@@ -639,6 +639,25 @@ impl ServerWebSocket {
         let handler = self.handler();
         let was_closed = self.is_closed();
         self.update_flags(|f| f.set_closed(true));
+        // Re-drive the owning server's "all connections closed" check once this
+        // socket's `active_connections` decrement (below) has landed. A graceful
+        // `server.stop()`/`server.close()` issued while this socket was still
+        // open leaves the all-closed promise pending; nothing else re-checks it
+        // after the socket finally closes, so without this the promise (and
+        // Node's `close` callback) would hang. Registered BEFORE the decrement
+        // defer so it runs AFTER it (scopeguard is LIFO).
+        let server_deinit = if !was_closed { handler.server_deinit } else { None };
+        scopeguard::defer! {
+            if let Some((server, deinit)) = server_deinit {
+                // SAFETY: stored by `set_routes`; the server owns this socket and
+                // outlives `on_close`. This defer runs after the decrement defer
+                // (LIFO) and is the final server-touching access in this frame —
+                // the `handler` shared borrow is dead here — so the `&mut Server`
+                // the thunk forms does not alias. The abrupt teardown path clears
+                // `server_deinit`, so this never re-enters a live `&mut self`.
+                unsafe { deinit(server) };
+            }
+        }
         scopeguard::defer! {
             if !was_closed {
                 handler.active_connections_saturating_sub(1);
@@ -724,6 +743,33 @@ impl ServerWebSocket {
             if !sig.aborted() {
                 sig.signal(handler.global_object(), CommonAbortReason::ConnectionClosed);
             }
+        }
+    }
+
+    /// Release this connection from the server's active-connection count for a
+    /// **server-initiated** close (`close()` / `terminate()`). Those set the
+    /// `closed` flag before the socket's eventual `on_close`, which then skips
+    /// its own decrement (it is gated on `!was_closed`) — so the decrement must
+    /// happen here instead, mirroring the on-open-error path. Also re-drives the
+    /// server's "all connections closed" check so a graceful `server.stop()`
+    /// issued while this socket was open can complete once it closes (otherwise
+    /// the stop/close promise — and Node's `close` callback — hangs).
+    ///
+    /// Must be called exactly once per connection, before the underlying
+    /// `websocket().end()`/`.close()` (which may synchronously dispatch — and
+    /// free behind — `on_close`). The `is_closed()` early-return in
+    /// `close()`/`terminate()` guarantees the once-per-connection contract.
+    fn release_active_connection_for_local_close(&self) {
+        let handler = self.handler();
+        handler.active_connections_saturating_sub(1);
+        // Copy the back-pointer out: `handler` borrows into the server, and must
+        // be dead before the thunk forms `&mut Server`. This read is its last use.
+        let server_deinit = handler.server_deinit;
+        if let Some((server, deinit)) = server_deinit {
+            // SAFETY: see `on_close`. Invoked from the `close()`/`terminate()` JS
+            // host fns on the JS thread — never nested inside a live `&mut Server`
+            // borrow, so forming `&mut Server` in the thunk does not alias.
+            unsafe { deinit(server) };
         }
     }
 
@@ -1355,6 +1401,9 @@ impl ServerWebSocket {
         };
 
         self.update_flags(|f| f.set_closed(true));
+        // Account for the close before the uws `end()` below, which may
+        // synchronously dispatch (and free behind) `on_close`.
+        self.release_active_connection_for_local_close();
         self.websocket().end(code, message_value.slice());
         Ok(JSValue::UNDEFINED)
     }
@@ -1374,6 +1423,10 @@ impl ServerWebSocket {
         }
 
         self.update_flags(|f| f.set_closed(true));
+        // Account for the close before the uws `close()` below, which (per the
+        // doc comment above) synchronously dispatches — and frees behind —
+        // `on_close`.
+        self.release_active_connection_for_local_close();
         self.websocket().close();
 
         Ok(JSValue::UNDEFINED)

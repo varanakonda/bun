@@ -1173,3 +1173,65 @@ it("server.upgrade() with Sec-WebSocket-Protocol in options.headers does not use
   });
   expect(exitCode).toBe(0);
 });
+
+describe("server.stop() with an active websocket (graceful shutdown)", () => {
+  // Regression: a graceful `server.stop()` around a WebSocket connection must
+  // resolve once the socket closes — for both client- and server-initiated
+  // closes. The all-connections-closed promise was never re-checked after a
+  // socket closed during shutdown, and the server-initiated close path (used by
+  // graphql-ws's server `dispose()`) additionally leaked the active-connection
+  // count, so `server.stop()` (and node:http `Server.close()`'s callback) hung
+  // forever. These must not hang; without the fix they time out.
+  function makeServer(onOpen: (ws: any) => void): Server {
+    return serve({
+      port: 0,
+      fetch(req, server) {
+        return server.upgrade(req) ? undefined : new Response("no upgrade", { status: 400 });
+      },
+      websocket: {
+        open(ws) {
+          onOpen(ws);
+        },
+        message() {},
+        close() {},
+      },
+    });
+  }
+
+  async function openClient(server: Server): Promise<WebSocket> {
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const ws = new WebSocket(`ws://localhost:${server.port}`);
+    ws.onopen = () => resolve();
+    ws.onerror = () => reject(new Error("client failed to connect"));
+    await promise;
+    return ws;
+  }
+
+  it("resolves after a client-initiated close", async () => {
+    const server = makeServer(() => {});
+    const ws = await openClient(server);
+    ws.close();
+    expect(await server.stop()).toBeUndefined();
+  });
+
+  it("resolves after a server-initiated close (graphql-ws dispose pattern)", async () => {
+    let serverWs: any;
+    const server = makeServer(ws => {
+      serverWs = ws;
+    });
+    await openClient(server);
+    serverWs.close();
+    expect(await server.stop()).toBeUndefined();
+  });
+
+  it("resolves when stop() is requested before the socket closes", async () => {
+    let serverWs: any;
+    const server = makeServer(ws => {
+      serverWs = ws;
+    });
+    await openClient(server);
+    const stopped = server.stop();
+    serverWs.close();
+    expect(await stopped).toBeUndefined();
+  });
+});

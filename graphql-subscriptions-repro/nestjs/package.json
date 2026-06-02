@@ -1,0 +1,33 @@
+{
+  "name": "bun-nestjs-query-graphql-ws-repro",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun app.ts",
+    "e2e": "bun e2e.ts"
+  },
+  "comment": "Versions are pinned to a combination that resolves under both Node and Bun. @nestjs/graphql >=13.3.0 breaks a deep import used by nestjs-query under BOTH runtimes (exports '\\''./*'\\'' regression), so it is pinned to 13.2.0. The DB driver is sql.js (pure JS/WASM) because better-sqlite3 is a native addon unsupported by Bun (oven-sh/bun#4290).",
+  "dependencies": {
+    "@apollo/server": "5.5.1",
+    "@as-integrations/express5": "^1.1.0",
+    "@nestjs/apollo": "13.2.0",
+    "@nestjs/common": "^11.1.24",
+    "@nestjs/core": "^11.1.24",
+    "@nestjs/graphql": "13.2.0",
+    "@nestjs/platform-express": "^11.1.24",
+    "@nestjs/typeorm": "^11.0.0",
+    "@ptc-org/nestjs-query-core": "9.4.0",
+    "@ptc-org/nestjs-query-graphql": "9.4.0",
+    "@ptc-org/nestjs-query-typeorm": "9.4.0",
+    "class-transformer": "0.5.1",
+    "class-validator": "0.15.1",
+    "graphql": "16.14.1",
+    "graphql-subscriptions": "^3.0.0",
+    "graphql-ws": "6.0.8",
+    "reflect-metadata": "0.2.2",
+    "rxjs": "7.8.2",
+    "sql.js": "^1.13.0",
+    "typeorm": "0.3.20",
+    "ws": "8.21.0"
+  }
+}

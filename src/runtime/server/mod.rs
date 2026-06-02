@@ -1591,6 +1591,12 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         } else if !self.flags.contains(ServerFlags::TERMINATED) {
             if let Some(ws) = self.config.websocket.as_mut() {
                 ws.handler.app = None;
+                // Clear BEFORE the abrupt `app.close()` below: that synchronously
+                // fires socket `on_close` handlers from inside this `&mut self`
+                // borrow, so they must NOT re-enter `deinit_if_we_can` (which
+                // would alias `self`). A cleared back-pointer makes `on_close`
+                // skip the re-check.
+                ws.handler.server_deinit = None;
             }
             self.flags.insert(ServerFlags::TERMINATED);
             // S012: `NewApp<SSL>` is a ZST opaque — safe `*mut → &mut` deref.
@@ -1616,6 +1622,19 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
         self.stop_listening(abrupt);
         self.deinit_if_we_can();
+    }
+
+    /// Type-erased trampoline stored in `WebSocketServerHandler::server_deinit`
+    /// so a WebSocket `on_close` (which only has the socket's user-data, not the
+    /// server's `SSL`/`DEBUG` generics) can re-drive `deinit_if_we_can()`.
+    ///
+    /// # Safety
+    /// `server` must be the `*mut NewServer<SSL, DEBUG>` stored by `set_routes`.
+    /// It outlives every WebSocket it owns and is only invoked on the JS thread.
+    unsafe fn deinit_if_we_can_thunk(server: *mut c_void) {
+        // SAFETY: caller contract — `server` is a live `*mut Self`; no other
+        // borrow of it is alive when a socket `on_close` defer fires this.
+        unsafe { (*server.cast::<Self>()).deinit_if_we_can() }
     }
 
     #[inline]
@@ -1682,6 +1701,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         if self.pending_requests == 0 && !self.has_listener() && !self.has_active_web_sockets() {
             if let Some(ws) = self.config.websocket.as_mut() {
                 ws.handler.app = None;
+                ws.handler.server_deinit = None;
             }
             self.unref();
 
@@ -2058,9 +2078,14 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         }
 
         // --- 2. WebSocket handler app reference ---
+        // Raw self-pointer for the WebSocket-close → `deinit_if_we_can` path.
+        // Taken before borrowing `self.config.websocket` so the `&mut self`
+        // reborrow does not overlap the field borrow below.
+        let server_ptr = std::ptr::from_mut(self).cast::<c_void>();
         if let Some(websocket) = self.config.websocket.as_mut() {
             websocket.global_object = self.global_this;
             websocket.handler.app = Some(std::ptr::from_mut(app).cast::<c_void>());
+            websocket.handler.server_deinit = Some((server_ptr, Self::deinit_if_we_can_thunk));
             websocket
                 .handler
                 .flags

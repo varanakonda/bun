@@ -30,6 +30,15 @@ pub struct Handler {
 
     pub app: Option<*mut c_void>,
 
+    /// Back-pointer to the owning server plus a monomorphized thunk that calls
+    /// its `deinit_if_we_can()`. Set in `Server::set_routes` (next to `app`),
+    /// cleared whenever the server detaches its `app`. A WebSocket `on_close`
+    /// uses it to re-drive the "all connections closed" check, so a graceful
+    /// `server.stop()` issued while sockets were still open can complete once
+    /// the last socket closes. Without this, the `stop()`/`close()` promise
+    /// never resolves (Node fires the `close` callback in this case).
+    pub server_deinit: Option<(*mut c_void, unsafe fn(*mut c_void))>,
+
     // Always set manually.
     // LIFETIMES.tsv = STATIC (vm) / JSC_BORROW (global_object) — both outlive the handler.
     pub vm: bun_ptr::BackRef<VirtualMachine>,
@@ -132,6 +141,7 @@ impl Handler {
             on_ping: JSValue::ZERO,
             on_pong: JSValue::ZERO,
             app: None,
+            server_deinit: None,
             vm: bun_ptr::BackRef::new(VirtualMachine::get()),
             global_object: bun_ptr::BackRef::new(global_object),
             active_connections: 0,
